@@ -623,22 +623,26 @@ function ensureMatchInnings(m) {
  */
 function normalizeMatchNumbers(m) {
   const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+  const keepObjects = arr => {
+    for (let i = arr.length - 1; i >= 0; i--) if (!isObj(arr[i])) arr.splice(i, 1);
+    return arr;
+  };
   m.maxOvers = num(m.maxOvers);
   m.createdAt = num(m.createdAt);
   m.updatedAt = num(m.updatedAt);
   if (m.currentInningIdx !== undefined) m.currentInningIdx = num(m.currentInningIdx);
-  m.innings = m.innings.filter(isObj);
+  keepObjects(m.innings);
   if (!m.innings.length) m.innings.push({ battingTeam: m.team1Id, bowlingTeam: m.team2Id });
   m.innings.forEach((inn, i) => {
     inn.inningNum = num(inn.inningNum) || (i + 1);
     ['runs', 'wickets', 'overs', 'balls', 'striker', 'bowler'].forEach(f => { inn[f] = num(inn[f]); });
     inn.target = inn.target == null ? null : num(inn.target);
-    inn.players = (Array.isArray(inn.players) ? inn.players : []).filter(isObj);
+    inn.players = Array.isArray(inn.players) ? keepObjects(inn.players) : [];
     inn.players.forEach(p => {
       ['runs', 'balls', 'fours', 'sixes'].forEach(f => { p[f] = num(p[f]); });
       p.out = !!p.out;
     });
-    inn.bowlers = (Array.isArray(inn.bowlers) ? inn.bowlers : []).filter(isObj);
+    inn.bowlers = Array.isArray(inn.bowlers) ? keepObjects(inn.bowlers) : [];
     inn.bowlers.forEach(b => {
       ['balls', 'overs', 'runs', 'wickets'].forEach(f => { b[f] = num(b[f]); });
     });
