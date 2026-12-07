@@ -138,7 +138,7 @@ function esc(s) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function num(v) {
-  const n = Number(v);
+  const n = (typeof v === 'number' || typeof v === 'string') ? Number(v) : NaN;
   return Number.isFinite(n) ? n : 0;
 }
 function safeColor(value, fallback) {
