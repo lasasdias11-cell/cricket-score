@@ -31,7 +31,6 @@ const DEFAULT_TEAMS = {
     id: 'whiteTigers',
     name: 'White Tigers',
     short: 'WT',
-    secretCode: 'White@tiger',
     members: ['Dilusha', 'Isala', 'Anuk'],
     color: '#38bdf8'
   },
@@ -39,7 +38,6 @@ const DEFAULT_TEAMS = {
     id: 'blackPanthers',
     name: 'Black Panthers',
     short: 'BP',
-    secretCode: 'Black@panthers',
     members: ['Jevon', 'Lasas', 'Shenal'],
     color: '#1d4ed8'
   }
@@ -110,7 +108,7 @@ const state = {
   customTeams: {},
   teamDocs: {},
   matches: [],
-  votes: {},                // { [teamId]: { proposedCode, votes: {member:true}, proposedCaptain, captainVotes: {} } }
+  votes: {},                // { [teamId]: { proposedCodeHash, proposedCodeSalt, votes: {member:true}, proposedCaptain, captainVotes: {} } }
   players: {},              // { [teamId__member]: { displayName, name, tag } }
   activeMatchId: null,
   syncError: false,
@@ -171,13 +169,58 @@ function getTeam(id) {
   if (id === 'individual_pool') return { id: 'individual_pool', name: 'Individual Players', short: 'IND', color: '#a855f7', members: [] };
   if (id === 'none' || !id) return { id: 'none', name: 'No Team', short: 'N/A', color: '#64748b', members: [] };
   const strId = String(id);
-  return state.teams[strId] || defaultTeams()[strId] || { id: strId, name: strId, short: strId.slice(0, 3).toUpperCase(), secretCode: '', members: [], color: '#3b82f6' };
+  return state.teams[strId] || defaultTeams()[strId] || { id: strId, name: strId, short: strId.slice(0, 3).toUpperCase(), members: [], color: '#3b82f6' };
 }
 function memberKey(teamId, member) { return teamId + '__' + member; }
 function loginEmailFor(teamId, member) {
   const emailName = member.toLowerCase().replace(/[^a-z0-9._+-]/g, '');
   const emailDomain = teamId.toLowerCase().replace(/[^a-z0-9]/g, '');
   return emailName + '@' + emailDomain + '.cricket';
+}
+const MIN_TEAM_CODE_LENGTH = 6;
+const TEAM_CODE_HASH_ITERATIONS = 150000;
+function randomSalt() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+async function hashTeamCode(code, salt) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(salt), iterations: TEAM_CODE_HASH_ITERATIONS }, key, 256);
+  return Array.from(new Uint8Array(bits), b => b.toString(16).padStart(2, '0')).join('');
+}
+const LEGACY_SECRET_FIELDS = {
+  teams: ['secretCode', 'team.secretCode', 'team.code'],
+  customTeams: ['secretCode', 'team.secretCode', 'team.code'],
+  votes: ['proposedCode']
+};
+function legacySecretPaths(col, data) {
+  return (LEGACY_SECRET_FIELDS[col] || []).filter(path => {
+    const parts = path.split('.');
+    const parent = parts.length > 1 ? data && data[parts[0]] : data;
+    return parent && typeof parent === 'object' && parts[parts.length - 1] in parent;
+  });
+}
+function stripLegacySecrets(col, data) {
+  const paths = legacySecretPaths(col, data);
+  if (!paths.length) return data;
+  const out = Object.assign({}, data);
+  paths.forEach(path => {
+    const parts = path.split('.');
+    if (parts.length > 1) {
+      out[parts[0]] = Object.assign({}, out[parts[0]]);
+      delete out[parts[0]][parts[1]];
+    } else {
+      delete out[path];
+    }
+  });
+  return out;
+}
+function withoutSecretCodes(docs, col) {
+  const out = {};
+  Object.keys(docs || {}).forEach(id => { out[id] = stripLegacySecrets(col || 'teams', docs[id]); });
+  return out;
 }
 function displayNameOf(teamId, member) {
   const p = state.players[memberKey(teamId, member)];
@@ -308,7 +351,11 @@ const db = (() => {
     if (load(LS.customTeams) == null) save(LS.customTeams, {});
   }
   function emit(col, data) { (subs[col] || []).slice().forEach(cb => cb(data)); }
-  function emitLocal(col) { emit(col, col === 'matches' ? (load(LS.matches) || []) : (load(LS[col]) || {})); }
+  function emitLocal(col) {
+    if (col === 'matches') return emit(col, load(LS.matches) || []);
+    const data = load(LS[col]) || {};
+    emit(col, LEGACY_SECRET_FIELDS[col] ? withoutSecretCodes(data, col) : data);
+  }
   function emitAllLocal() { ['teams', 'customTeams', 'matches', 'votes', 'players'].forEach(emitLocal); }
 
   async function ensureAuth() {
@@ -383,7 +430,16 @@ const db = (() => {
           emit(col, arr);
         } else {
           const obj = {};
-          snap.forEach(d => obj[d.id] = d.data());
+          snap.forEach(d => {
+            const raw = d.data();
+            const paths = legacySecretPaths(col, raw);
+            if (paths.length) {
+              const del = {};
+              paths.forEach(path => { del[path] = firebase.firestore.FieldValue.delete(); });
+              d.ref.update(del).catch(err => console.warn('[Thursday Cricket] Could not remove legacy secrets:', err));
+            }
+            obj[d.id] = stripLegacySecrets(col, raw);
+          });
           save(LS[col], obj);
           emit(col, obj);
         }
@@ -418,6 +474,7 @@ const db = (() => {
 
   async function saveTeam(id, data) {
     const clean = sanitizeForFirestore(data);
+    if (clean) delete clean.secretCode;
     const isCustom = !!(clean && clean.custom) || !!(state.customTeams && state.customTeams[id]);
     const col = isCustom ? 'customTeams' : 'teams';
     const key = isCustom ? LS.customTeams : LS.teams;
@@ -437,6 +494,7 @@ const db = (() => {
 
   async function saveCustomTeam(id, data) {
     const clean = sanitizeForFirestore(Object.assign({}, data, { custom: true }));
+    delete clean.secretCode;
     try {
       if (mode === 'firestore') {
         await ensureAuth();
@@ -506,7 +564,7 @@ const db = (() => {
     try {
       if (mode === 'firestore') {
         await ensureAuth();
-        if (clean && (clean.proposedCode || clean.proposedCaptain)) {
+        if (clean && (clean.proposedCodeHash || clean.proposedCaptain)) {
           await fs.collection('teamVotes').doc(teamId).set(clean);
         } else {
           await fs.collection('teamVotes').doc(teamId).delete();
@@ -515,7 +573,7 @@ const db = (() => {
     } catch (e) { fail('saveVote', e); }
     finally {
       const all = load(LS.votes) || {};
-      if (clean && (clean.proposedCode || clean.proposedCaptain)) all[teamId] = clean;
+      if (clean && (clean.proposedCodeHash || clean.proposedCaptain)) all[teamId] = clean;
       else delete all[teamId];
       save(LS.votes, all);
       if (mode !== 'firestore') emitLocal('votes');
@@ -728,7 +786,7 @@ function rebuildTeams() {
   Object.keys(state.customTeams || {}).forEach(id => {
     merged[id] = Object.assign({}, merged[id] || {}, state.customTeams[id], { custom: true });
   });
-  state.teams = merged;
+  state.teams = withoutSecretCodes(merged);
 }
 
 function applyTeams(data) {
@@ -850,11 +908,17 @@ async function handleLoginClick(e) {
     return;
   }
 
+  const passwordEl = document.getElementById('login-password');
+  const password = passwordEl ? passwordEl.value : '';
+  if (!password) {
+    openGlassModal('Please enter your password.', 'error');
+    return;
+  }
+
   setLoginLoading(true);
   const team = getTeam(selected.dataset.teamId);
   const member = selected.dataset.member;
   const email = loginEmailFor(team.id, member);
-  const password = team.secretCode;
 
   try {
     if (typeof firebase === 'undefined' || !firebase.auth) {
@@ -862,6 +926,7 @@ async function handleLoginClick(e) {
     }
     const auth = firebase.auth();
     await auth.signInWithEmailAndPassword(email, password);
+    if (passwordEl) passwordEl.value = '';
     state.user = { teamId: team.id, member, displayName: displayNameOf(team.id, member) };
     persistUser();
     startSubscriptions();
@@ -1131,8 +1196,7 @@ function renderDashboard() {
         (team.captain ? '<span class="badge badge-captain">👑 ' + esc(captainName) + ' (Captain)</span>' : '') +
       '</div>' +
       '<p class="mt" style="font-size:.88rem">👑 <strong>Active Captain:</strong> <span class="accent">' + esc(captainName) + '</span></p>' +
-      '<p class="muted mt" style="font-size:.85rem">Members: ' + (team.members || []).map(m => esc(displayNameOf(team.id, m)) + (m === team.captain ? ' (C)' : '')).join(', ') + '</p>' +
-      '<p class="muted" style="font-size:.85rem">Secret code: <code>' + esc(team.secretCode) + '</code></p>';
+      '<p class="muted mt" style="font-size:.85rem">Members: ' + (team.members || []).map(m => esc(displayNameOf(team.id, m)) + (m === team.captain ? ' (C)' : '')).join(', ') + '</p>';
   }
 
   const live = state.matches.filter(m => m.status === 'live');
@@ -1256,7 +1320,8 @@ function teamCreatorFormHTML() {
             '<input type="color" class="tc-color" value="#38bdf8" />' +
           '</div>' +
         '</div>' +
-        '<label class="field"><span>Team Secret Code</span><input type="text" class="tc-code" placeholder="e.g. Lions@2026" minlength="4" required /></label>' +
+        '<label class="field"><span>Team Secret Code</span><input type="password" class="tc-code" placeholder="e.g. Lions@2026" minlength="6" autocomplete="new-password" required /></label>' +
+        '<p class="hint">Only a hash of the code is stored. Member accounts must be created with this code as their password.</p>' +
       '</div>' +
       '<div class="field" style="margin-top:8px"><span>Squad Roster (Enter Player Names)</span></div>' +
       '<div class="roster-builder roster-inputs">' +
@@ -1288,7 +1353,7 @@ function renderTeamBuilderCard() {
                 '<span class="swatch" style="background:' + safeColor(t.color, '#3b82f6') + '"></span>' +
                 '<div>' +
                   '<div class="t-name">' + esc(t.name) + ' (' + esc(t.short) + ')</div>' +
-                  '<div class="t-meta">' + (t.members || []).length + ' players · Code: ' + esc(t.secretCode) + '</div>' +
+                  '<div class="t-meta">' + (t.members || []).length + ' players</div>' +
                 '</div>' +
               '</div>' +
               '<button type="button" class="btn btn-sm btn-ghost" data-action="delete-custom-team" data-id="' + t.id + '" title="Delete custom team">🗑</button>' +
@@ -1316,15 +1381,18 @@ async function handleCreateTeam(e) {
   if (!name) return openGlassModal('Please enter a team name.', 'error');
   if (!shortTag) return openGlassModal('Please enter a short tag.', 'error');
   if (members.length < 2) return openGlassModal('A team must have at least 2 players.', 'error');
-  if (code.length < 4) return openGlassModal('Secret code must be at least 4 characters.', 'error');
+  if (code.length < MIN_TEAM_CODE_LENGTH) return openGlassModal('Secret code must be at least ' + MIN_TEAM_CODE_LENGTH + ' characters.', 'error');
 
   const teamId = 'team_' + uid();
+  const codeSalt = randomSalt();
   const newTeam = {
     id: teamId,
     name,
     short: shortTag,
     color,
-    secretCode: code,
+    codeHash: await hashTeamCode(code, codeSalt),
+    codeSalt,
+    codeUpdatedAt: Date.now(),
     members,
     custom: true,
     createdAt: Date.now()
@@ -2707,37 +2775,86 @@ function saveDisplayName(name) {
   openGlassModal('Display name updated!', 'success');
 }
 
-function checkVotePassed(teamId, v) {
+async function applyTeamCodeToAccount(code) {
+  const user = typeof firebase !== 'undefined' && firebase.auth ? firebase.auth().currentUser : null;
+  if (!user || user.isAnonymous) throw new Error('Not signed in as a member.');
+  await user.updatePassword(code);
+}
+
+function teamCodeErrorMessage(err) {
+  if (err && err.code === 'auth/requires-recent-login') return 'For security, sign out and sign in again, then re-enter the new code.';
+  if (err && err.code === 'auth/weak-password') return 'The new code is too weak for a password. Propose a stronger code.';
+  return 'Could not update your password. Please try again.';
+}
+
+async function checkVotePassed(teamId, v, code) {
   const needed = majority(teamId);
   const got = Object.keys(v.votes || {}).length;
   if (got >= needed) {
-    state.teams[teamId].secretCode = v.proposedCode;
-    db.saveTeam(teamId, state.teams[teamId]);
-    db.saveVote(teamId, { proposedCode: '', votes: {}, proposedCaptain: v.proposedCaptain || '', captainVotes: v.captainVotes || {} });
-    openGlassModal('✅ Secret code changed successfully!', 'success');
+    const team = state.teams[teamId];
+    team.codeHash = v.proposedCodeHash;
+    team.codeSalt = v.proposedCodeSalt;
+    team.codeUpdatedAt = Date.now();
+    db.saveTeam(teamId, team);
+    db.saveVote(teamId, { proposedCodeHash: '', proposedCodeSalt: '', votes: {}, proposedCaptain: v.proposedCaptain || '', captainVotes: v.captainVotes || {} });
+    try {
+      await applyTeamCodeToAccount(code);
+      openGlassModal('✅ New code approved and set as your password. Teammates must apply it in Settings.', 'success');
+    } catch (err) {
+      console.error('[Thursday Cricket] Password update failed:', err);
+      openGlassModal('✅ New code approved. ' + teamCodeErrorMessage(err), 'error');
+    }
   } else {
     openGlassModal('Vote recorded (' + got + '/' + needed + ').', 'success');
   }
 }
 
-function voteForCode(proposed) {
+async function voteForCode(proposed) {
   const teamId = state.user.teamId;
   const clean = (proposed || '').trim();
-  if (clean.length < 4) return openGlassModal('Code must be at least 4 characters.', 'error');
-  const v = state.votes[teamId] || { proposedCode: '', votes: {} };
-  if (v.proposedCode !== clean) { v.proposedCode = clean; v.votes = {}; }
+  if (clean.length < MIN_TEAM_CODE_LENGTH) return openGlassModal('Code must be at least ' + MIN_TEAM_CODE_LENGTH + ' characters.', 'error');
+  const v = state.votes[teamId] || { votes: {} };
+  const sameProposal = v.proposedCodeHash && v.proposedCodeSalt && (await hashTeamCode(clean, v.proposedCodeSalt)) === v.proposedCodeHash;
+  if (!sameProposal) {
+    v.proposedCodeSalt = randomSalt();
+    v.proposedCodeHash = await hashTeamCode(clean, v.proposedCodeSalt);
+    v.votes = {};
+  }
   v.votes[state.user.member] = true;
   db.saveVote(teamId, v);
-  checkVotePassed(teamId, v);
+  checkVotePassed(teamId, v, clean);
 }
 
-function voteYes() {
+async function voteYes(entered) {
   const teamId = state.user.teamId;
-  const v = state.votes[teamId] || { proposedCode: '', votes: {} };
-  if (!v.proposedCode) return openGlassModal('No active code vote.', 'error');
+  const v = state.votes[teamId] || { votes: {} };
+  if (!v.proposedCodeHash) return openGlassModal('No active code vote.', 'error');
+  const clean = (entered || '').trim();
+  if (!clean || (await hashTeamCode(clean, v.proposedCodeSalt)) !== v.proposedCodeHash) {
+    return openGlassModal('Enter the proposed code (shared by your teammate) to vote yes.', 'error');
+  }
+  if (!v.votes) v.votes = {};
   v.votes[state.user.member] = true;
   db.saveVote(teamId, v);
-  checkVotePassed(teamId, v);
+  checkVotePassed(teamId, v, clean);
+}
+
+async function applyApprovedTeamCode(entered) {
+  const team = getTeam(state.user.teamId);
+  const clean = (entered || '').trim();
+  if (!team.codeHash || !team.codeSalt) return openGlassModal('Your team has not approved a new code yet.', 'error');
+  if (!clean || (await hashTeamCode(clean, team.codeSalt)) !== team.codeHash) {
+    return openGlassModal('That does not match the code your team approved.', 'error');
+  }
+  try {
+    await applyTeamCodeToAccount(clean);
+    const input = document.getElementById('apply-code-input');
+    if (input) input.value = '';
+    openGlassModal('✅ Your password now matches the approved team code.', 'success');
+  } catch (err) {
+    console.error('[Thursday Cricket] Password update failed:', err);
+    openGlassModal(teamCodeErrorMessage(err), 'error');
+  }
 }
 
 function proposeCaptain(candidate) {
@@ -2746,7 +2863,7 @@ function proposeCaptain(candidate) {
   const team = getTeam(teamId);
   const clean = (candidate || '').trim();
   if (!(team.members || []).includes(clean)) return openGlassModal('Please select a member of your squad.', 'error');
-  const v = state.votes[teamId] || { proposedCode: '', votes: {} };
+  const v = state.votes[teamId] || { votes: {} };
   if (v.proposedCaptain !== clean) {
     v.proposedCaptain = clean;
     v.captainVotes = {};
@@ -2857,30 +2974,37 @@ function renderTeam() {
   // 3. Secret Code Vote
   const voteEl = document.getElementById('team-vote');
   if (voteEl) {
-    const v = state.votes[u.teamId] || { proposedCode: '', votes: {} };
+    const v = state.votes[u.teamId] || { votes: {} };
     const needed = majority(team.id);
     const got = Object.keys(v.votes || {}).length;
     const voters = Object.keys(v.votes || {}).map(esc).join(', ');
-    const activeVote = v.proposedCode && got > 0;
-    const alreadyVoted = !!v.votes[u.member];
+    const activeVote = v.proposedCodeHash && got > 0;
+    const alreadyVoted = !!(v.votes && v.votes[u.member]);
 
     voteEl.innerHTML =
       '<h3 class="card-title">🔐 Change Team Secret Code</h3>' +
-      '<p class="muted" style="font-size:.85rem">Current code: <code>' + esc(team.secretCode) + '</code></p>' +
+      '<p class="muted" style="font-size:.85rem">Codes are never shown in the app. Share proposed codes with teammates privately.</p>' +
       (activeVote
         ? '<div class="mt" style="background:rgba(0,0,0,.22);border-radius:12px;padding:12px">' +
-            '<div class="spread"><span>Proposed Code:</span><code>' + esc(v.proposedCode) + '</code></div>' +
+            '<div class="spread"><span>A new code has been proposed.</span></div>' +
             '<div class="muted" style="font-size:.82rem;margin-top:6px">Votes: ' + got + '/' + needed + ' — ' + voters + '</div>' +
             '<div class="progress mt"><div class="progress-fill" style="width:' + Math.min(100, got / needed * 100) + '%"></div></div>' +
-            '<p class="hint">A majority must approve. Proposing a different code resets the vote.</p>' +
+            '<p class="hint">A majority must approve. To vote yes, enter the proposed code. Proposing a different code resets the vote.</p>' +
           '</div>'
         : '<p class="hint">No active vote. Propose a new code — it needs ' + needed + ' vote(s) to take effect.</p>') +
-      (activeVote && !alreadyVoted
-        ? '<button type="button" class="btn btn-primary btn-block mt" data-action="vote-yes">👍 Vote Yes for "' + esc(v.proposedCode) + '"</button>' : '') +
       '<form data-form="vote" class="mt">' +
-        '<label class="field"><span>New Secret Code</span><input id="vote-code-input" type="text" placeholder="e.g. NewSecret123" minlength="4" required /></label>' +
-        '<button type="submit" class="btn btn-block">Propose / Vote for Code</button>' +
-      '</form>';
+        '<label class="field"><span>' + (activeVote ? 'Proposed or New Secret Code' : 'New Secret Code') + '</span><input id="vote-code-input" type="password" autocomplete="new-password" placeholder="e.g. NewSecret123" minlength="' + MIN_TEAM_CODE_LENGTH + '" required /></label>' +
+        (activeVote && !alreadyVoted
+          ? '<button type="button" class="btn btn-primary btn-block mt" data-action="vote-yes">👍 Vote Yes for Proposed Code</button>' : '') +
+        '<button type="submit" class="btn btn-block mt">Propose / Vote for Code</button>' +
+      '</form>' +
+      (team.codeHash
+        ? '<form data-form="apply-code" class="mt">' +
+            '<label class="field"><span>Apply Approved Code to My Account</span><input id="apply-code-input" type="password" autocomplete="new-password" minlength="' + MIN_TEAM_CODE_LENGTH + '" required /></label>' +
+            '<p class="hint">After your team approves a new code, enter it here to make it your sign-in password.</p>' +
+            '<button type="submit" class="btn btn-block">Update My Password</button>' +
+          '</form>'
+        : '');
   }
 
   // 4. Custom Teams Manager in Settings
@@ -2899,7 +3023,7 @@ function renderTeam() {
                   '<span class="swatch" style="background:' + safeColor(t.color, '#3b82f6') + '"></span>' +
                   '<div>' +
                     '<div class="t-name">' + esc(t.name) + ' (' + esc(t.short) + ')</div>' +
-                    '<div class="t-meta">' + (t.members || []).length + ' members · Code: <code>' + esc(t.secretCode) + '</code></div>' +
+                    '<div class="t-meta">' + (t.members || []).length + ' members</div>' +
                   '</div>' +
                 '</div>' +
                 '<button type="button" class="btn btn-sm btn-ghost" data-action="delete-custom-team" data-id="' + t.id + '" title="Delete custom team">🗑</button>' +
@@ -3034,7 +3158,7 @@ function globalClick(e) {
       break;
     }
     case 'vote-yes':
-      voteYes();
+      voteYes(document.getElementById('vote-code-input').value);
       break;
     case 'vote-captain-yes':
       voteCaptainYes();
@@ -3071,6 +3195,7 @@ function globalSubmit(e) {
   else if (kind === 'create-team') handleCreateTeam(e);
   else if (kind === 'profile') saveDisplayName(document.getElementById('display-name-input').value);
   else if (kind === 'vote') voteForCode(document.getElementById('vote-code-input').value);
+  else if (kind === 'apply-code') applyApprovedTeamCode(document.getElementById('apply-code-input').value);
   else if (kind === 'captain') proposeCaptain(document.getElementById('captain-candidate-select').value);
 }
 
