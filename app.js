@@ -137,6 +137,10 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+function num(v) {
+  const n = (typeof v === 'number' || typeof v === 'string') ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : 0;
+}
 function safeColor(value, fallback) {
   return /^#[0-9a-f]{6}$/i.test(value || '') ? value : fallback;
 }
@@ -378,12 +382,16 @@ const db = (() => {
 
         if (col === 'matches') {
           const arr = [];
-          snap.forEach(d => arr.push(d.data()));
+          snap.forEach(d => arr.push(Object.assign({}, d.data(), { id: d.id })));
           save(LS.matches, arr);
           emit(col, arr);
         } else {
           const obj = {};
-          snap.forEach(d => obj[d.id] = d.data());
+          snap.forEach(d => {
+            obj[d.id] = (col === 'teams' || col === 'customTeams')
+              ? Object.assign({}, d.data(), { id: d.id })
+              : d.data();
+          });
           save(LS[col], obj);
           emit(col, obj);
         }
@@ -597,6 +605,8 @@ function ensureMatchInnings(m) {
     }
   }
 
+  normalizeMatchNumbers(m);
+
   // Ensure current active inning index is bounded
   if (m.currentInningIdx === undefined || m.currentInningIdx >= m.innings.length) {
     m.currentInningIdx = m.innings.length - 1;
@@ -605,6 +615,38 @@ function ensureMatchInnings(m) {
     m.team1Id = m.innings[0] ? m.innings[0].battingTeam : 'whiteTigers';
     m.team2Id = m.innings[0] ? m.innings[0].bowlingTeam : 'blackPanthers';
   }
+}
+
+/**
+ * Coerces every score field to a finite number so stored data can never
+ * smuggle markup into the HTML renderers.
+ */
+function normalizeMatchNumbers(m) {
+  const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+  const keepObjects = arr => {
+    for (let i = arr.length - 1; i >= 0; i--) if (!isObj(arr[i])) arr.splice(i, 1);
+    return arr;
+  };
+  m.maxOvers = num(m.maxOvers);
+  m.createdAt = num(m.createdAt);
+  m.updatedAt = num(m.updatedAt);
+  if (m.currentInningIdx !== undefined) m.currentInningIdx = num(m.currentInningIdx);
+  keepObjects(m.innings);
+  if (!m.innings.length) m.innings.push({ battingTeam: m.team1Id, bowlingTeam: m.team2Id });
+  m.innings.forEach((inn, i) => {
+    inn.inningNum = num(inn.inningNum) || (i + 1);
+    ['runs', 'wickets', 'overs', 'balls', 'striker', 'bowler'].forEach(f => { inn[f] = num(inn[f]); });
+    inn.target = inn.target == null ? null : num(inn.target);
+    inn.players = Array.isArray(inn.players) ? keepObjects(inn.players) : [];
+    inn.players.forEach(p => {
+      ['runs', 'balls', 'fours', 'sixes'].forEach(f => { p[f] = num(p[f]); });
+      p.out = !!p.out;
+    });
+    inn.bowlers = Array.isArray(inn.bowlers) ? keepObjects(inn.bowlers) : [];
+    inn.bowlers.forEach(b => {
+      ['balls', 'overs', 'runs', 'wickets'].forEach(f => { b[f] = num(b[f]); });
+    });
+  });
 }
 
 /**
@@ -1103,10 +1145,10 @@ function matchSummaryHTML(m) {
       '</div>' +
       '<div class="match-summary">' +
         (m.isIndividual
-          ? '<div class="side"><div class="s-name">Individual Players</div><div class="s-score">' + (m.innings[0] ? (m.innings[0].runs || 0) + '/' + (m.innings[0].wickets || 0) : '0/0') + '</div></div>'
+          ? '<div class="side"><div class="s-name">Individual Players</div><div class="s-score">' + (m.innings[0] ? num(m.innings[0].runs) + '/' + num(m.innings[0].wickets) : '0/0') + '</div></div>'
           : m.innings.map(inn => {
               const meta = getTeam(inn.battingTeam);
-              return '<div class="side"><div class="s-name">' + esc(meta.name) + ' (Inn ' + inn.inningNum + ')</div><div class="s-score">' + (inn.runs || 0) + '/' + (inn.wickets || 0) + '</div></div>';
+              return '<div class="side"><div class="s-name">' + esc(meta.name) + ' (Inn ' + num(inn.inningNum) + ')</div><div class="s-score">' + num(inn.runs) + '/' + num(inn.wickets) + '</div></div>';
             }).join('<div class="vs">vs</div>')) +
       '</div>' +
       (res && res.text ? '<div class="muted mt" style="font-size:.82rem;font-weight:700">📢 ' + esc(res.text) + '</div>' : '') +
@@ -1143,7 +1185,7 @@ function renderDashboard() {
       (live.length
         ? live.map(m =>
             '<div class="spread"><div><strong>' + esc(m.name) + '</strong><br/><span class="muted" style="font-size:.8rem">' + esc(summaryLine(m)) + ' · ' + modeLabel(m.mode) + '</span></div>' +
-            '<button class="btn btn-sm" data-action="open-match" data-id="' + m.id + '">Open</button></div>' +
+            '<button class="btn btn-sm" data-action="open-match" data-id="' + esc(m.id) + '">Open</button></div>' +
             '<hr style="border-color:rgba(255,255,255,.08);margin:10px 0" />').join('')
         : '<div class="empty" style="padding:18px 8px">No live match right now.</div>') +
       '<button class="btn btn-primary btn-block mt" data-action="go-match">＋ Start a Match</button>';
@@ -1291,7 +1333,7 @@ function renderTeamBuilderCard() {
                   '<div class="t-meta">' + (t.members || []).length + ' players · Code: ' + esc(t.secretCode) + '</div>' +
                 '</div>' +
               '</div>' +
-              '<button type="button" class="btn btn-sm btn-ghost" data-action="delete-custom-team" data-id="' + t.id + '" title="Delete custom team">🗑</button>' +
+              '<button type="button" class="btn btn-sm btn-ghost" data-action="delete-custom-team" data-id="' + esc(t.id) + '" title="Delete custom team">🗑</button>' +
             '</div>').join('') +
         '</div>'
       : '');
@@ -1503,7 +1545,7 @@ function renderLiveArea() {
       live.map(m =>
         '<div class="match-item glass"><div class="m-top">' +
           '<div><div class="m-name">' + esc(m.name) + '</div><div class="m-date">' + fmtDate(m.updatedAt) + ' · ' + modeLabel(m.mode) + '</div></div>' +
-          '<button class="btn btn-sm" data-action="open-match" data-id="' + m.id + '">Scorecard →</button>' +
+          '<button class="btn btn-sm" data-action="open-match" data-id="' + esc(m.id) + '">Scorecard →</button>' +
         '</div></div>').join('');
     return;
   }
@@ -1527,22 +1569,22 @@ function liveHTML(m) {
         const isActive = i === currentIdx;
         const isCompleted = inn.completed;
         return '' +
-          '<button type="button" class="innings-tab' + (isActive ? ' is-active' : '') + (isCompleted ? ' is-completed' : '') + '" data-action="switch-inning" data-id="' + m.id + '" data-idx="' + i + '">' +
-            'Innings ' + inn.inningNum + ': ' + esc(innTeam.short) + ' (' + (inn.runs || 0) + '/' + (inn.wickets || 0) + ')' +
+          '<button type="button" class="innings-tab' + (isActive ? ' is-active' : '') + (isCompleted ? ' is-completed' : '') + '" data-action="switch-inning" data-id="' + esc(m.id) + '" data-idx="' + i + '">' +
+            'Innings ' + num(inn.inningNum) + ': ' + esc(innTeam.short) + ' (' + num(inn.runs) + '/' + num(inn.wickets) + ')' +
             (isCompleted ? ' ✓' : '') +
           '</button>';
       }).join('') +
       (m.innings.length === 1 && m.status === 'live'
-        ? '<button type="button" class="btn btn-sm btn-ghost" data-action="init-second-innings" data-id="' + m.id + '">＋ Start 2nd Innings</button>'
+        ? '<button type="button" class="btn btn-sm btn-ghost" data-action="init-second-innings" data-id="' + esc(m.id) + '">＋ Start 2nd Innings</button>'
         : '') +
     '</div>');
 
   // Target & Required Run Rate Calculation
   let targetBannerHtml = '';
   if (!m.isIndividual && isInning2 && activeInning.target) {
-    const target = activeInning.target;
-    const runsNeeded = Math.max(0, target - (activeInning.runs || 0));
-    const ballsBowled = activeInning.balls || 0;
+    const target = num(activeInning.target);
+    const runsNeeded = Math.max(0, target - num(activeInning.runs));
+    const ballsBowled = num(activeInning.balls);
     const crr = ballsBowled > 0 ? (activeInning.runs / (ballsBowled / 6)).toFixed(2) : '0.00';
 
     let rrrText = '';
@@ -1558,14 +1600,14 @@ function liveHTML(m) {
     if (activeInning.runs >= target) {
       targetBannerHtml =
         '<div class="target-banner is-won">' +
-          '<div class="target-title">🎉 Target Achieved! ' + esc(batTeam.name) + ' won by ' + Math.max(0, 10 - (activeInning.wickets || 0)) + ' wickets!</div>' +
-          '<div class="target-stats"><span class="target-badge">Score: ' + (activeInning.runs || 0) + '/' + (activeInning.wickets || 0) + '</span><span class="target-badge">Target: ' + target + '</span></div>' +
+          '<div class="target-title">🎉 Target Achieved! ' + esc(batTeam.name) + ' won by ' + Math.max(0, 10 - num(activeInning.wickets)) + ' wickets!</div>' +
+          '<div class="target-stats"><span class="target-badge">Score: ' + num(activeInning.runs) + '/' + num(activeInning.wickets) + '</span><span class="target-badge">Target: ' + target + '</span></div>' +
         '</div>';
     } else if (activeInning.wickets >= 10 || (m.maxOvers && ballsBowled >= m.maxOvers * 6)) {
       targetBannerHtml =
         '<div class="target-banner is-out">' +
           '<div class="target-title">🔴 All Out! ' + esc(bowlTeam.name) + ' won by ' + Math.max(0, (target - 1) - activeInning.runs) + ' runs!</div>' +
-          '<div class="target-stats"><span class="target-badge">Score: ' + (activeInning.runs || 0) + '/' + (activeInning.wickets || 0) + '</span><span class="target-badge">Target: ' + target + '</span></div>' +
+          '<div class="target-stats"><span class="target-badge">Score: ' + num(activeInning.runs) + '/' + num(activeInning.wickets) + '</span><span class="target-badge">Target: ' + target + '</span></div>' +
         '</div>';
     } else {
       targetBannerHtml =
@@ -1585,15 +1627,15 @@ function liveHTML(m) {
     nextInningsBannerHtml =
       '<div class="init-innings-box">' +
         '<h4>🏁 1st Innings Concluded?</h4>' +
-        '<p>Initialize 2nd Innings: sets Target to <strong>' + ((activeInning.runs || 0) + 1) + ' runs</strong> and swaps sides for ' + esc(bowlTeam.name) + '.</p>' +
-        '<button type="button" class="btn btn-primary" data-action="init-second-innings" data-id="' + m.id + '">⚡ Initialize 2nd Innings (Target: ' + ((activeInning.runs || 0) + 1) + ')</button>' +
+        '<p>Initialize 2nd Innings: sets Target to <strong>' + (num(activeInning.runs) + 1) + ' runs</strong> and swaps sides for ' + esc(bowlTeam.name) + '.</p>' +
+        '<button type="button" class="btn btn-primary" data-action="init-second-innings" data-id="' + esc(m.id) + '">⚡ Initialize 2nd Innings (Target: ' + (num(activeInning.runs) + 1) + ')</button>' +
       '</div>';
   }
 
   // Header controls
   const headerAction = m.status === 'live'
-    ? '<button class="btn btn-danger btn-sm" data-action="end-match" data-id="' + m.id + '">🏁 Finalize Match</button>'
-    : '<div class="row"><span class="badge badge-won">✓ Completed</span><button class="btn btn-sm btn-ghost" data-action="reopen-match" data-id="' + m.id + '" title="Reopen match to edit">✏️ Edit</button></div>';
+    ? '<button class="btn btn-danger btn-sm" data-action="end-match" data-id="' + esc(m.id) + '">🏁 Finalize Match</button>'
+    : '<div class="row"><span class="badge badge-won">✓ Completed</span><button class="btn btn-sm btn-ghost" data-action="reopen-match" data-id="' + esc(m.id) + '" title="Reopen match to edit">✏️ Edit</button></div>';
 
   // Active Innings Team Card
   const canEdit = m.status === 'live';
@@ -1601,12 +1643,12 @@ function liveHTML(m) {
 
   const activeInningText = m.isIndividual
     ? '<strong>Individual Players</strong>'
-    : '<strong>Active Inning:</strong> Innings ' + activeInning.inningNum + ' (' + esc(batTeam.name) + ' Batting)';
+    : '<strong>Active Inning:</strong> Innings ' + num(activeInning.inningNum) + ' (' + esc(batTeam.name) + ' Batting)';
 
   return '' +
     '<div class="spread">' +
       '<div><div class="row">' + (m.status === 'live' ? '<span class="pulse"></span>' : '') + '<h3 class="card-title" style="margin:0">' + esc(m.name) + '</h3></div>' +
-      '<div class="muted" style="font-size:.82rem">' + modeLabel(m.mode) + ' · ' + (m.isIndividual ? 'Individual Match · ' : '') + (m.maxOvers ? m.maxOvers + ' overs · ' : '') + 'updated ' + fmtDate(m.updatedAt) + '</div></div>' +
+      '<div class="muted" style="font-size:.82rem">' + modeLabel(m.mode) + ' · ' + (m.isIndividual ? 'Individual Match · ' : '') + (m.maxOvers ? num(m.maxOvers) + ' overs · ' : '') + 'updated ' + fmtDate(m.updatedAt) + '</div></div>' +
       headerAction +
     '</div>' +
     '<div class="innings-bar mt">' +
@@ -1630,18 +1672,18 @@ function inningCardHTML(m, inn, inningIdx, canEdit) {
   let body = '';
   if (mode === 'quick') {
     body =
-      '<div class="scoreline mt"><span class="score-big" id="totals-' + tid + '">' + (inn.runs || 0) + '</span><span class="score-meta">/ ' + (inn.wickets || 0) + ' wickets</span></div>' +
+      '<div class="scoreline mt"><span class="score-big" id="totals-' + esc(tid) + '">' + num(inn.runs) + '</span><span class="score-meta">/ ' + num(inn.wickets) + ' wickets</span></div>' +
       '<div class="grid grid-2 mt">' +
-        '<label class="field"><span>' + (m.isIndividual ? 'Total Runs' : 'Team Runs') + '</span><input type="number" min="0" inputmode="numeric" value="' + (inn.runs || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-        '<label class="field"><span>Wickets Fallen</span><input type="number" min="0" max="10" inputmode="numeric" value="' + (inn.wickets || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-        '<label class="field"><span>Overs Bowled</span><input type="number" step="0.1" min="0" inputmode="decimal" value="' + ((inn.balls || 0) / 6) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+        '<label class="field"><span>' + (m.isIndividual ? 'Total Runs' : 'Team Runs') + '</span><input type="number" min="0" inputmode="numeric" value="' + num(inn.runs) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+        '<label class="field"><span>Wickets Fallen</span><input type="number" min="0" max="10" inputmode="numeric" value="' + num(inn.wickets) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+        '<label class="field"><span>Overs Bowled</span><input type="number" step="0.1" min="0" inputmode="decimal" value="' + (num(inn.balls) / 6) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
       '</div>';
   } else if (mode === 'post-detailed') {
     const rows = (inn.players || []).map((p, i) => {
       const label = playerLabel(p, tid);
       const nameHtml = p.member
         ? '<div class="pd-name"><span class="badge badge-you" style="font-size:.7rem;padding:2px 8px">' + esc(meta.short) + '</span> ' + esc(label) + '</div>'
-        : '<div class="row" style="flex:1"><input type="text" value="' + esc(p.name) + '" data-rename data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Player name" /><button type="button" class="btn btn-sm btn-ghost" data-action="remove-player" data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" title="Remove">✕</button></div>';
+        : '<div class="row" style="flex:1"><input type="text" value="' + esc(p.name) + '" data-rename data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Player name" /><button type="button" class="btn btn-sm btn-ghost" data-action="remove-player" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" title="Remove">✕</button></div>';
       const sr = p.balls ? ((p.runs / p.balls) * 100).toFixed(1) : '0.0';
 
       return '' +
@@ -1651,14 +1693,14 @@ function inningCardHTML(m, inn, inningIdx, canEdit) {
             '<span class="pd-sr">SR: ' + sr + '</span>' +
           '</div>' +
           '<div class="pd-inputs">' +
-            '<div class="pd-input-wrap"><label>Runs</label><input type="number" min="0" inputmode="numeric" value="' + (p.runs || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></div>' +
-            '<div class="pd-input-wrap"><label>Balls</label><input type="number" min="0" inputmode="numeric" value="' + (p.balls || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="balls"' + (canEdit ? '' : ' disabled') + ' /></div>' +
-            '<div class="pd-input-wrap"><label>4s</label><input type="number" min="0" inputmode="numeric" value="' + (p.fours || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="fours"' + (canEdit ? '' : ' disabled') + ' /></div>' +
-            '<div class="pd-input-wrap"><label>6s</label><input type="number" min="0" inputmode="numeric" value="' + (p.sixes || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="sixes"' + (canEdit ? '' : ' disabled') + ' /></div>' +
+            '<div class="pd-input-wrap"><label>Runs</label><input type="number" min="0" inputmode="numeric" value="' + num(p.runs) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></div>' +
+            '<div class="pd-input-wrap"><label>Balls</label><input type="number" min="0" inputmode="numeric" value="' + num(p.balls) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="balls"' + (canEdit ? '' : ' disabled') + ' /></div>' +
+            '<div class="pd-input-wrap"><label>4s</label><input type="number" min="0" inputmode="numeric" value="' + num(p.fours) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="fours"' + (canEdit ? '' : ' disabled') + ' /></div>' +
+            '<div class="pd-input-wrap"><label>6s</label><input type="number" min="0" inputmode="numeric" value="' + num(p.sixes) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="sixes"' + (canEdit ? '' : ' disabled') + ' /></div>' +
           '</div>' +
           '<div class="pd-footer">' +
             '<label class="pd-status-toggle' + (p.out ? ' is-out' : ' not-out') + '">' +
-              '<input type="checkbox" data-out data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '"' + (p.out ? ' checked' : '') + (canEdit ? '' : ' disabled') + ' />' +
+              '<input type="checkbox" data-out data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '"' + (p.out ? ' checked' : '') + (canEdit ? '' : ' disabled') + ' />' +
               '<span>' + (p.out ? '❌ Out (Dismissed)' : '🏏 Not Out') + '</span>' +
             '</label>' +
           '</div>' +
@@ -1667,13 +1709,13 @@ function inningCardHTML(m, inn, inningIdx, canEdit) {
 
     const bowlingRows = (inn.bowlers || []).map((b, i) => {
       const bLabel = b.member ? displayNameOf(inn.bowlingTeam, b.member) : b.name;
-      const balls = b.balls || 0;
+      const balls = num(b.balls);
       const oversVal = fmtOvers(balls);
       const econ = balls > 0 ? (b.runs / (balls / 6)).toFixed(1) : '0.0';
 
       const nameHtml = b.member
         ? '<div class="bd-name">' + esc(bLabel) + '</div>'
-        : '<div class="row" style="flex:1"><input type="text" value="' + esc(b.name) + '" data-rename-bowler data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Bowler name" /><button type="button" class="btn btn-sm btn-ghost" data-action="remove-bowler" data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" title="Remove">✕</button></div>';
+        : '<div class="row" style="flex:1"><input type="text" value="' + esc(b.name) + '" data-rename-bowler data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Bowler name" /><button type="button" class="btn btn-sm btn-ghost" data-action="remove-bowler" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" title="Remove">✕</button></div>';
 
       return '' +
         '<div class="bowl-detailed-card">' +
@@ -1682,73 +1724,73 @@ function inningCardHTML(m, inn, inningIdx, canEdit) {
             '<div class="bd-econ">Econ: ' + econ + '</div>' +
           '</div>' +
           '<div class="bd-inputs">' +
-            '<div class="pd-input-wrap"><label>Overs (e.g. 2.4)</label><input type="number" step="0.1" min="0" inputmode="decimal" value="' + oversVal + '" data-bowl data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></div>' +
-            '<div class="pd-input-wrap"><label>Runs</label><input type="number" min="0" inputmode="numeric" value="' + (b.runs || 0) + '" data-bowl data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></div>' +
-            '<div class="pd-input-wrap"><label>Wickets</label><input type="number" min="0" inputmode="numeric" value="' + (b.wickets || 0) + '" data-bowl data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></div>' +
+            '<div class="pd-input-wrap"><label>Overs (e.g. 2.4)</label><input type="number" step="0.1" min="0" inputmode="decimal" value="' + oversVal + '" data-bowl data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></div>' +
+            '<div class="pd-input-wrap"><label>Runs</label><input type="number" min="0" inputmode="numeric" value="' + num(b.runs) + '" data-bowl data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></div>' +
+            '<div class="pd-input-wrap"><label>Wickets</label><input type="number" min="0" inputmode="numeric" value="' + num(b.wickets) + '" data-bowl data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></div>' +
           '</div>' +
         '</div>';
     }).join('');
 
     body =
-      '<div class="scoreline mt"><span class="score-big" id="totals-' + tid + '">' + (inn.runs || 0) + '</span><span class="score-meta">/ ' + (inn.wickets || 0) + ' wickets</span></div>' +
-      '<div class="scorecard-subhead"><span>🏏 ' + (m.isIndividual ? 'Player Scores' : 'Batting Scorecard (' + esc(meta.name) + ')') + '</span>' + (canEdit ? '<button type="button" class="btn btn-sm btn-ghost" data-action="add-player" data-match="' + m.id + '" data-inning="' + inningIdx + '">＋ Add Player</button>' : '') + '</div>' +
+      '<div class="scoreline mt"><span class="score-big" id="totals-' + esc(tid) + '">' + num(inn.runs) + '</span><span class="score-meta">/ ' + num(inn.wickets) + ' wickets</span></div>' +
+      '<div class="scorecard-subhead"><span>🏏 ' + (m.isIndividual ? 'Player Scores' : 'Batting Scorecard (' + esc(meta.name) + ')') + '</span>' + (canEdit ? '<button type="button" class="btn btn-sm btn-ghost" data-action="add-player" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '">＋ Add Player</button>' : '') + '</div>' +
       '<div>' + (rows || '<div class="empty" style="padding:12px">No players yet.</div>') + '</div>' +
-      '<div class="scorecard-subhead mt"><span>🎯 Bowling Figures' + (m.isIndividual ? '' : ' (' + esc(bowlMeta.name) + ')') + '</span>' + (canEdit ? '<button type="button" class="btn btn-sm btn-ghost" data-action="add-bowler" data-match="' + m.id + '" data-inning="' + inningIdx + '">＋ Add Bowler</button>' : '') + '</div>' +
+      '<div class="scorecard-subhead mt"><span>🎯 Bowling Figures' + (m.isIndividual ? '' : ' (' + esc(bowlMeta.name) + ')') + '</span>' + (canEdit ? '<button type="button" class="btn btn-sm btn-ghost" data-action="add-bowler" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '">＋ Add Bowler</button>' : '') + '</div>' +
       '<div>' + (bowlingRows || '<div class="empty" style="padding:12px">No bowlers yet.</div>') + '</div>';
   } else if (mode === 'retro') {
     const rows = (inn.players || []).map((p, i) => {
       const label = playerLabel(p, tid);
       const nameHtml = p.member
         ? '<div class="p-name">' + esc(label) + '</div>'
-        : '<input type="text" value="' + esc(p.name) + '" data-rename data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Player name" />';
+        : '<input type="text" value="' + esc(p.name) + '" data-rename data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Player name" />';
       return '' +
         '<div class="player-row">' + nameHtml +
           '<div class="p-inputs">' +
-            '<label>Runs<input type="number" min="0" inputmode="numeric" value="' + (p.runs || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-            '<label>Balls<input type="number" min="0" inputmode="numeric" value="' + (p.balls || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="balls"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-            '<label>4s<input type="number" min="0" inputmode="numeric" value="' + (p.fours || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="fours"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-            '<label>6s<input type="number" min="0" inputmode="numeric" value="' + (p.sixes || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="sixes"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+            '<label>Runs<input type="number" min="0" inputmode="numeric" value="' + num(p.runs) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+            '<label>Balls<input type="number" min="0" inputmode="numeric" value="' + num(p.balls) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="balls"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+            '<label>4s<input type="number" min="0" inputmode="numeric" value="' + num(p.fours) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="fours"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+            '<label>6s<input type="number" min="0" inputmode="numeric" value="' + num(p.sixes) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="sixes"' + (canEdit ? '' : ' disabled') + ' /></label>' +
           '</div>' +
-          '<label class="p-out' + (p.out ? ' is-out' : '') + '"><input type="checkbox" data-out data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '"' + (p.out ? ' checked' : '') + (canEdit ? '' : ' disabled') + ' /> Out (dismissed)</label>' +
+          '<label class="p-out' + (p.out ? ' is-out' : '') + '"><input type="checkbox" data-out data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '"' + (p.out ? ' checked' : '') + (canEdit ? '' : ' disabled') + ' /> Out (dismissed)</label>' +
         '</div>';
     }).join('');
 
     body =
-      '<div class="scoreline mt"><span class="score-big" id="totals-' + tid + '">' + (inn.runs || 0) + '</span><span class="score-meta">/ ' + (inn.wickets || 0) + ' wickets</span></div>' +
+      '<div class="scoreline mt"><span class="score-big" id="totals-' + esc(tid) + '">' + num(inn.runs) + '</span><span class="score-meta">/ ' + num(inn.wickets) + ' wickets</span></div>' +
       '<div class="grid grid-2 mt">' +
-        '<label class="field"><span>' + (m.isIndividual ? 'Total Runs' : 'Team Runs') + '</span><input type="number" min="0" inputmode="numeric" value="' + (inn.runs || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-        '<label class="field"><span>Wickets Fallen</span><input type="number" min="0" max="10" inputmode="numeric" value="' + (inn.wickets || 0) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-        '<label class="field"><span>Overs Bowled</span><input type="number" step="0.1" min="0" inputmode="decimal" value="' + ((inn.balls || 0) / 6) + '" data-score data-match="' + m.id + '" data-inning="' + inningIdx + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+        '<label class="field"><span>' + (m.isIndividual ? 'Total Runs' : 'Team Runs') + '</span><input type="number" min="0" inputmode="numeric" value="' + num(inn.runs) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+        '<label class="field"><span>Wickets Fallen</span><input type="number" min="0" max="10" inputmode="numeric" value="' + num(inn.wickets) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+        '<label class="field"><span>Overs Bowled</span><input type="number" step="0.1" min="0" inputmode="decimal" value="' + (num(inn.balls) / 6) + '" data-score data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
       '</div>' +
       '<div class="mt">' + rows + '</div>' +
-      (canEdit ? '<button type="button" class="btn btn-sm btn-ghost mt" data-action="add-player" data-match="' + m.id + '" data-inning="' + inningIdx + '">＋ Add Player</button>' : '');
+      (canEdit ? '<button type="button" class="btn btn-sm btn-ghost mt" data-action="add-player" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '">＋ Add Player</button>' : '');
   } else {
     // Detailed Mode
     const striker = inn.striker || 0;
     const rows = (inn.players || []).map((p, i) => {
       const isStriker = i === striker;
       const label = playerLabel(p, tid);
-      const clickAttr = canEdit ? ' data-action="set-striker" data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '"' : '';
+      const clickAttr = canEdit ? ' data-action="set-striker" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '"' : '';
       const nameHtml = p.member
         ? esc(label)
-        : '<input type="text" value="' + esc(p.name) + '" data-rename data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Player name" onclick="event.stopPropagation()" />' +
-          (canEdit ? '<button type="button" class="btn btn-sm btn-ghost" data-action="remove-player" data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" title="Remove" onclick="event.stopPropagation()" style="margin-left:4px;padding:2px 6px">✕</button>' : '');
+        : '<input type="text" value="' + esc(p.name) + '" data-rename data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" class="p-name-input" placeholder="Player name" onclick="event.stopPropagation()" />' +
+          (canEdit ? '<button type="button" class="btn btn-sm btn-ghost" data-action="remove-player" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" title="Remove" onclick="event.stopPropagation()" style="margin-left:4px;padding:2px 6px">✕</button>' : '');
       return '' +
         '<div class="prow' + (isStriker ? ' is-striker' : '') + (p.out ? ' is-out' : '') + '"' + clickAttr + '>' +
           '<div class="p-name">' + nameHtml +
             (isStriker ? ' <span class="badge badge-live">batting</span>' : '') +
             (p.out ? ' <span class="badge badge-lost">out</span>' : '') +
           '</div>' +
-          '<div class="p-stat">' + (p.runs || 0) + ' runs · ' + (p.balls || 0) + ' balls' + (p.fours ? ' · ' + p.fours + '×4' : '') + (p.sixes ? ' · ' + p.sixes + '×6' : '') + '</div>' +
+          '<div class="p-stat">' + num(p.runs) + ' runs · ' + num(p.balls) + ' balls' + (p.fours ? ' · ' + num(p.fours) + '×4' : '') + (p.sixes ? ' · ' + num(p.sixes) + '×6' : '') + '</div>' +
         '</div>';
     }).join('');
 
     const strikerName = (inn.players && inn.players[striker] && playerLabel(inn.players[striker], tid)) || 'None (Add player)';
     const runpad = canEdit
       ? '<div class="runpad">' +
-          [0, 1, 2, 3, 4, 6].map(r => '<button type="button" class="run-btn" data-action="ball" data-match="' + m.id + '" data-inning="' + inningIdx + '" data-runs="' + r + '">' + r + '</button>').join('') +
-          '<button type="button" class="run-btn wicket" data-action="wicket" data-match="' + m.id + '" data-inning="' + inningIdx + '">W</button>' +
-          '<button type="button" class="run-btn undo" data-action="undo" data-match="' + m.id + '" data-inning="' + inningIdx + '">↩</button>' +
+          [0, 1, 2, 3, 4, 6].map(r => '<button type="button" class="run-btn" data-action="ball" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-runs="' + r + '">' + r + '</button>').join('') +
+          '<button type="button" class="run-btn wicket" data-action="wicket" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '">W</button>' +
+          '<button type="button" class="run-btn undo" data-action="undo" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '">↩</button>' +
         '</div>'
       : '';
 
@@ -1757,28 +1799,28 @@ function inningCardHTML(m, inn, inningIdx, canEdit) {
       '<div class="bowlers">' + (inn.bowlers || []).map((b, i) =>
         '<div class="bowl-row">' +
           '<div class="b-name">' + esc(b.member ? displayNameOf(inn.bowlingTeam, b.member) : b.name) + '</div>' +
-          '<div class="b-overs">' + fmtOvers(b.balls || 0) + ' ov</div>' +
+          '<div class="b-overs">' + fmtOvers(num(b.balls)) + ' ov</div>' +
           '<div class="b-inputs">' +
-            '<label>Overs<input type="number" step="0.1" min="0" inputmode="decimal" value="' + fmtOvers(b.balls || 0) + '" data-bowl data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-            '<label>Runs<input type="number" min="0" inputmode="numeric" value="' + (b.runs || 0) + '" data-bowl data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
-            '<label>Wkts<input type="number" min="0" inputmode="numeric" value="' + (b.wickets || 0) + '" data-bowl data-match="' + m.id + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+            '<label>Overs<input type="number" step="0.1" min="0" inputmode="decimal" value="' + fmtOvers(num(b.balls)) + '" data-bowl data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="overs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+            '<label>Runs<input type="number" min="0" inputmode="numeric" value="' + num(b.runs) + '" data-bowl data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="runs"' + (canEdit ? '' : ' disabled') + ' /></label>' +
+            '<label>Wkts<input type="number" min="0" inputmode="numeric" value="' + num(b.wickets) + '" data-bowl data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '" data-idx="' + i + '" data-field="wickets"' + (canEdit ? '' : ' disabled') + ' /></label>' +
           '</div>' +
         '</div>').join('') + '</div>'
     ) : '';
 
     body =
-      '<div class="scoreline mt"><span class="score-big" id="totals-' + tid + '">' + (inn.runs || 0) + '</span>' +
-      '<span class="score-meta">/ <span id="wkts-' + tid + '">' + (inn.wickets || 0) + '</span> · <span id="overs-' + tid + '">' + fmtOvers(totalBalls(inn)) + '</span> ov</span></div>' +
-      '<div class="batting-line" id="batting-' + tid + '">Batting: <strong>' + esc(strikerName) + '</strong></div>' +
-      '<div class="over-dots" id="dots-' + tid + '">' + overDots(totalBalls(inn)) + '</div>' +
+      '<div class="scoreline mt"><span class="score-big" id="totals-' + esc(tid) + '">' + num(inn.runs) + '</span>' +
+      '<span class="score-meta">/ <span id="wkts-' + esc(tid) + '">' + num(inn.wickets) + '</span> · <span id="overs-' + esc(tid) + '">' + fmtOvers(totalBalls(inn)) + '</span> ov</span></div>' +
+      '<div class="batting-line" id="batting-' + esc(tid) + '">Batting: <strong>' + esc(strikerName) + '</strong></div>' +
+      '<div class="over-dots" id="dots-' + esc(tid) + '">' + overDots(totalBalls(inn)) + '</div>' +
       runpad +
-      '<div class="batters" id="batters-' + tid + '">' + (rows || '<div class="empty" style="padding:14px;border:1px dashed rgba(255,255,255,0.1);border-radius:12px;margin:8px 0">No players yet. Click "＋ Add Batter" below to add players!</div>') + '</div>' +
+      '<div class="batters" id="batters-' + esc(tid) + '">' + (rows || '<div class="empty" style="padding:14px;border:1px dashed rgba(255,255,255,0.1);border-radius:12px;margin:8px 0">No players yet. Click "＋ Add Batter" below to add players!</div>') + '</div>' +
       bowling +
-      (canEdit ? '<button type="button" class="btn btn-sm btn-ghost mt" data-action="add-bowler" data-match="' + m.id + '" data-inning="' + inningIdx + '">＋ Add Bowler</button>' : '') +
-      (canEdit ? '<button type="button" class="btn btn-sm btn-ghost mt" data-action="add-player" data-match="' + m.id + '" data-inning="' + inningIdx + '">＋ Add Batter</button>' : '');
+      (canEdit ? '<button type="button" class="btn btn-sm btn-ghost mt" data-action="add-bowler" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '">＋ Add Bowler</button>' : '') +
+      (canEdit ? '<button type="button" class="btn btn-sm btn-ghost mt" data-action="add-player" data-match="' + esc(m.id) + '" data-inning="' + inningIdx + '">＋ Add Batter</button>' : '');
   }
 
-  const cardTitle = m.isIndividual ? 'Individual Players' : (esc(meta.name) + ' (Innings ' + inn.inningNum + ')');
+  const cardTitle = m.isIndividual ? 'Individual Players' : (esc(meta.name) + ' (Innings ' + num(inn.inningNum) + ')');
   const cardBadge = m.isIndividual ? 'Live Score' : 'Batting';
 
   return '' +
@@ -2524,7 +2566,7 @@ function printMatchHTML(m, matchNum) {
   h += '  <div class="print-match-header">';
   h += '    <div>';
   h += '      <div class="print-match-title">' + (matchNum ? 'Match #' + matchNum + ': ' : '') + esc(m.name) + '</div>';
-  h += '      <div style="font-size:10.5px;color:#64748b">' + fmtDate(m.createdAt) + ' · ' + modeLabel(m.mode) + (m.maxOvers ? ' · ' + m.maxOvers + ' ov match' : '') + '</div>';
+  h += '      <div style="font-size:10.5px;color:#64748b">' + fmtDate(m.createdAt) + ' · ' + modeLabel(m.mode) + (m.maxOvers ? ' · ' + num(m.maxOvers) + ' ov match' : '') + '</div>';
   h += '    </div>';
   h += '    <div class="print-match-result ' + resultClass + '">' + esc(resultText) + '</div>';
   h += '  </div>';
@@ -2532,12 +2574,12 @@ function printMatchHTML(m, matchNum) {
   h += '  <div class="print-teams-row">';
   m.innings.forEach(inn => {
     const meta = getTeam(inn.battingTeam);
-    const balls = inn.balls || 0;
+    const balls = num(inn.balls);
     const oversText = balls > 0 ? ' (' + fmtOvers(balls) + ' ov)' : '';
-    const targetText = inn.target ? ' · Target: ' + inn.target : '';
+    const targetText = inn.target ? ' · Target: ' + num(inn.target) : '';
     h += '<div class="print-team-box" style="border-left-color:' + safeColor(meta.color, '#0284c7') + '">';
-    h += '  <div class="print-tb-title">' + esc(meta.name) + ' (Innings ' + inn.inningNum + ')' + targetText + '</div>';
-    h += '  <div class="print-tb-score">' + (inn.runs || 0) + '/' + (inn.wickets || 0) + oversText + '</div>';
+    h += '  <div class="print-tb-title">' + esc(meta.name) + ' (Innings ' + num(inn.inningNum) + ')' + targetText + '</div>';
+    h += '  <div class="print-tb-score">' + num(inn.runs) + '/' + num(inn.wickets) + oversText + '</div>';
     h += '</div>';
   });
   h += '  </div>';
@@ -2548,17 +2590,17 @@ function printMatchHTML(m, matchNum) {
       const bowlMeta = getTeam(inn.bowlingTeam);
 
       if (inn.players && inn.players.length) {
-        h += '<div style="font-weight:700;font-size:11.5px;color:#1e3a8a;margin-top:10px">🏏 Innings ' + inn.inningNum + ' Batting — ' + esc(meta.name) + '</div>';
+        h += '<div style="font-weight:700;font-size:11.5px;color:#1e3a8a;margin-top:10px">🏏 Innings ' + num(inn.inningNum) + ' Batting — ' + esc(meta.name) + '</div>';
         h += '<table class="print-table"><thead><tr><th>Batter</th><th>Runs</th><th>Balls</th><th>4s</th><th>6s</th><th>SR</th><th>Dismissal</th></tr></thead><tbody>';
         inn.players.forEach(p => {
           const sr = p.balls ? ((p.runs / p.balls) * 100).toFixed(1) : '0.0';
           const statusSpan = p.out ? '<span class="print-badge-out">Out</span>' : '<span class="print-badge-notout">Not Out</span>';
           h += '<tr>';
           h += '  <td><strong>' + esc(playerLabel(p, inn.battingTeam)) + '</strong></td>';
-          h += '  <td><strong>' + (p.runs || 0) + '</strong></td>';
-          h += '  <td>' + (p.balls || 0) + '</td>';
-          h += '  <td>' + (p.fours || 0) + '</td>';
-          h += '  <td>' + (p.sixes || 0) + '</td>';
+          h += '  <td><strong>' + num(p.runs) + '</strong></td>';
+          h += '  <td>' + num(p.balls) + '</td>';
+          h += '  <td>' + num(p.fours) + '</td>';
+          h += '  <td>' + num(p.sixes) + '</td>';
           h += '  <td>' + sr + '</td>';
           h += '  <td>' + statusSpan + '</td>';
           h += '</tr>';
@@ -2567,17 +2609,17 @@ function printMatchHTML(m, matchNum) {
       }
 
       if (inn.bowlers && inn.bowlers.length) {
-        h += '<div style="font-weight:700;font-size:11.5px;color:#1e3a8a;margin-top:6px">🎯 Innings ' + inn.inningNum + ' Bowling — ' + esc(bowlMeta.name) + '</div>';
+        h += '<div style="font-weight:700;font-size:11.5px;color:#1e3a8a;margin-top:6px">🎯 Innings ' + num(inn.inningNum) + ' Bowling — ' + esc(bowlMeta.name) + '</div>';
         h += '<table class="print-table"><thead><tr><th>Bowler</th><th>Overs</th><th>Runs Conceded</th><th>Wickets</th><th>Economy</th></tr></thead><tbody>';
         inn.bowlers.forEach(b => {
-          const bBalls = b.balls || 0;
+          const bBalls = num(b.balls);
           const econ = bBalls > 0 ? (b.runs / (bBalls / 6)).toFixed(1) : '0.0';
           const bName = b.member ? displayNameOf(inn.bowlingTeam, b.member) : b.name;
           h += '<tr>';
           h += '  <td><strong>' + esc(bName) + '</strong></td>';
           h += '  <td>' + fmtOvers(bBalls) + '</td>';
-          h += '  <td>' + (b.runs || 0) + '</td>';
-          h += '  <td><strong>' + (b.wickets || 0) + '</strong></td>';
+          h += '  <td>' + num(b.runs) + '</td>';
+          h += '  <td><strong>' + num(b.wickets) + '</strong></td>';
           h += '  <td>' + econ + '</td>';
           h += '</tr>';
         });
@@ -2902,7 +2944,7 @@ function renderTeam() {
                     '<div class="t-meta">' + (t.members || []).length + ' members · Code: <code>' + esc(t.secretCode) + '</code></div>' +
                   '</div>' +
                 '</div>' +
-                '<button type="button" class="btn btn-sm btn-ghost" data-action="delete-custom-team" data-id="' + t.id + '" title="Delete custom team">🗑</button>' +
+                '<button type="button" class="btn btn-sm btn-ghost" data-action="delete-custom-team" data-id="' + esc(t.id) + '" title="Delete custom team">🗑</button>' +
               '</div>').join('') +
           '</div>'
         : '<p class="hint">No custom teams created yet. Create one in the Match Setup tab.</p>') +
@@ -2920,7 +2962,7 @@ function renderTeam() {
         THEMES.map(t => {
           const isActive = t.id === activeTheme;
           return '' +
-            '<button type="button" class="theme-card' + (isActive ? ' is-active' : '') + '" data-action="set-theme" data-theme-id="' + t.id + '">' +
+            '<button type="button" class="theme-card' + (isActive ? ' is-active' : '') + '" data-action="set-theme" data-theme-id="' + esc(t.id) + '">' +
               '<div class="theme-card-top">' +
                 '<span class="theme-card-title">' + t.icon + ' ' + esc(t.name) + '</span>' +
                 (isActive ? '<span class="badge badge-won" style="font-size:.68rem">✓ Active</span>' : '') +
