@@ -49,6 +49,10 @@
             <span>Username</span>
             <select id="username-select" required></select>
           </label>
+          <label class="field">
+            <span>Password</span>
+            <input id="login-password" type="password" autocomplete="current-password" required />
+          </label>
           <button type="submit" id="sign-in-btn" class="btn btn-primary btn-block" onclick="handleLoginClick()">
             <span id="btn-text">Sign In →</span>
             <span id="btn-loader" style="display: none;"><i class="fa-solid fa-spinner fa-spin"></i> Signing in...</span>
